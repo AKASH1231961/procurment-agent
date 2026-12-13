@@ -10,7 +10,6 @@
 {% set r = snapshot.retrieval %}
 {% set adv = r.advised %}
 {% set oth = r.not_advised %}
-
 <div class="dash">
 
 <section class="section" id="overview">
@@ -40,7 +39,7 @@
     <article class="kpi tone-green">
       <div class="kpi-label">Total cost avoided</div>
       <div class="kpi-value">${{ "{:,.2f}".format(snapshot.total_cost_avoided) }}</div>
-      <div class="kpi-note">(max − agreed) × quantity, agreed deals</div>
+      <div class="kpi-note">Authorized total-spend cap − actual agreed total</div>
     </article>
     <article class="kpi tone-blue">
       <div class="kpi-label">Savings vs. seller’s first ask</div>
@@ -55,7 +54,7 @@
     <article class="kpi tone-blue">
       <div class="kpi-label">Budget compliance</div>
       <div class="kpi-value">{{ snapshot.budget_compliance_rate|pct }}</div>
-      <div class="kpi-note">{{ snapshot.budget_compliant_agreements }} of {{ snapshot.budget_evaluable_agreements }} deals within the authorized limit</div>
+      <div class="kpi-note">{{ snapshot.budget_compliant_agreements }} of {{ snapshot.budget_evaluable_agreements }} deals within the authorized unit-price or total-spend limit</div>
     </article>
   </div>
 
@@ -66,6 +65,54 @@
     <div><span>Task completion</span><strong>{{ snapshot.task_completion.rate|pct }}</strong></div>
     <div><span>LLM tokens</span><strong>{{ "{:,}".format(snapshot.token_usage.total) }}</strong></div>
   </div>
+</section>
+
+<section class="section" id="live-conversation">
+  <div class="section-head">
+    <div>
+      <h2>Latest negotiation</h2>
+      <p>The most recently started negotiation, updated automatically while it is running.</p>
+    </div>
+    {% if snapshot.latest_session and snapshot.latest_session.status == "In progress" %}<span class="live"><i></i>In progress</span>{% endif %}
+  </div>
+  {% if snapshot.latest_session %}
+    {% set session = snapshot.latest_session %}
+    <article class="panel live-conversation">
+      <div class="live-conversation-head">
+        <div><h3>{{ session.product }}</h3><p>{{ session.supplier or session.seller }} · Started {{ session.started_at|when }}</p></div>
+        <span class="badge {{ 'badge-in-progress' if session.status == 'In progress' else 'badge-settled' }}">{{ session.status }}</span>
+      </div>
+      <div class="facts">
+        <div class="fact"><span>Session</span><strong>{{ session.id }}</strong></div>
+        {% if session.quantity %}<div class="fact"><span>Quantity</span><strong>{{ session.quantity }}</strong></div>{% endif %}
+        {% if session.opening_offer %}<div class="fact"><span>Opening offer</span><strong>{{ session.opening_offer }}</strong></div>{% endif %}
+        {% if session.max_price %}<div class="fact"><span>Buyer limit</span><strong>{{ session.max_price }}</strong></div>{% endif %}
+        {% if session.original_total_spend_cap %}<div class="fact"><span>Total-spend cap</span><strong>{{ session.original_total_spend_cap }}</strong></div>{% endif %}
+        {% if session.agreed_price %}<div class="fact"><span>Agreed price</span><strong>{{ session.agreed_price }}</strong></div>{% endif %}
+        {% if session.total_amount %}<div class="fact"><span>Total amount</span><strong>{{ session.total_amount }}</strong></div>{% endif %}
+        <div class="fact"><span>Turns</span><strong>{{ session.messages|length }}</strong></div>
+      </div>
+      {% if session.messages %}
+        <div class="thread" aria-live="polite">
+          {% for message in session.messages %}
+            <article class="msg {{ 'buyer' if message.speaker == 'Buyer' else 'seller' }}">
+              <div class="msg-head">
+                <strong>{{ message.speaker }} agent</strong><span class="type">{{ message.message_type }}</span>
+                {% if message.timestamp %}<time>{{ message.timestamp|when }}</time>{% endif %}
+              </div>
+              <p>{{ message.text or "No message text was recorded." }}</p>
+              {% if message.price %}<span class="price-chip">${{ "%.2f"|format(message.price) }} / unit</span>{% endif %}
+            </article>
+          {% endfor %}
+        </div>
+      {% else %}
+        <p class="footnote">Negotiation started. The transcript will appear when the first message is recorded.</p>
+      {% endif %}
+      {% if session.reason %}<div class="note reason"><div><strong>Outcome note</strong>{{ session.reason }}</div></div>{% endif %}
+    </article>
+  {% else %}
+    <section class="panel"><div class="empty"><strong>No negotiation sessions recorded</strong><p>After a negotiation starts, its latest transcript will appear here.</p></div></section>
+  {% endif %}
 </section>
 
 <section class="section" id="performance">
@@ -295,8 +342,10 @@
               {% if session.quantity %}<div class="fact"><span>Quantity</span><strong>{{ session.quantity }}</strong></div>{% endif %}
               {% if session.opening_offer %}<div class="fact"><span>Opening offer</span><strong>{{ session.opening_offer }}</strong></div>{% endif %}
               {% if session.max_price %}<div class="fact"><span>Buyer limit</span><strong>{{ session.max_price }}</strong></div>{% endif %}
+              {% if session.original_total_spend_cap %}<div class="fact"><span>Total-spend cap</span><strong>{{ session.original_total_spend_cap }}</strong></div>{% endif %}
               {% if session.benchmark_price %}<div class="fact"><span>Supplier reference</span><strong>{{ session.benchmark_price }}</strong></div>{% endif %}
               {% if session.agreed_price %}<div class="fact"><span>Agreed price</span><strong>{{ session.agreed_price }}</strong></div>{% endif %}
+              {% if session.total_amount %}<div class="fact"><span>Total amount</span><strong>{{ session.total_amount }}</strong></div>{% endif %}
               <div class="fact"><span>Turns</span><strong>{{ session.messages|length }}</strong></div>
             </div>
             {% if session.messages %}
@@ -330,7 +379,7 @@
       {% endfor %}
     </div>
   {% else %}
-    <section class="panel"><div class="empty"><strong>No negotiation sessions recorded</strong><p>When the buyer agent negotiates with a supplier, the live transcript appears here.</p></div></section>
+    <section class="panel"><div class="empty"><strong>No negotiation sessions recorded</strong><p>When the buyer agent negotiates with a supplier, the transcript appears here.</p></div></section>
   {% endif %}
 </section>
 

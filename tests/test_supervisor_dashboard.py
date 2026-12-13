@@ -55,6 +55,29 @@ def test_parse_sessions_reads_dialogue_outcome_and_supervisor_feedback():
     }
 
 
+def test_parser_prefers_final_quantity_and_reads_spend_cap():
+    log_text = """## Negotiation session `bulk-session`
+
+- Started (UTC): 2026-11-05T10:00:00+00:00
+- Product: Widget
+- Quantity: 4
+- Buyer maximum: 110.00 per unit
+- Original total-spend cap: 440.00
+
+**Outcome: agreed**
+- Agreed price: 80.00 per unit
+- Agreed quantity: 5
+- Total amount: 400.00
+"""
+
+    session = dashboard._parse_sessions(log_text)[0]
+
+    assert session["quantity"] == "5"
+    assert session["original_quantity"] == "4"
+    assert session["original_total_spend_cap"] == "440.00"
+    assert session["total_amount"] == "400.00"
+
+
 def test_snapshot_summarizes_database_and_negotiation_log(tmp_path, monkeypatch):
     database_path = tmp_path / "procurement.db"
     log_path = tmp_path / "negotiations.md"
@@ -166,6 +189,21 @@ def test_negotiation_metrics_split_rates_and_exclude_missing_benchmarks():
         {"name": "Supplier A", "agreements": 2, "completed": 2, "rate": 1},
         {"name": "Supplier B", "agreements": 1, "completed": 2, "rate": 0.5},
     ]
+
+
+def test_budget_compliance_uses_total_spend_cap_when_logged():
+    metrics = dashboard._negotiation_metrics([{
+        "outcome": "agreed",
+        "product": "Widget",
+        "supplier": "Supplier A",
+        "agreed_price": "90.00 per unit",
+        "max_price": "100.00 per unit",
+        "original_total_spend_cap": "400.00",
+        "total_amount": "450.00",
+    }])
+
+    assert metrics["budget_compliance_rate"] == 0
+    assert metrics["budget_evaluable_agreements"] == 1
 
 
 def test_recent_unfinished_session_is_marked_in_progress():
@@ -293,6 +331,7 @@ def test_active_dialogue_is_read_from_live_activity_store(tmp_path, monkeypatch)
         speaker="Seller",
         message_type="COUNTER",
         message_text="counters at 100 per unit.",
+        quantity=5,
     )
 
     snapshot = dashboard.get_dashboard_snapshot()
@@ -300,10 +339,63 @@ def test_active_dialogue_is_read_from_live_activity_store(tmp_path, monkeypatch)
     assert snapshot["active_sessions"] == 1
     assert snapshot["sessions"][0]["id"] == "live-session"
     assert snapshot["sessions"][0]["status"] == "In progress"
+    assert snapshot["sessions"][0]["quantity"] == "5"
     assert [message["message_type"] for message in snapshot["sessions"][0]["messages"]] == [
         "PROPOSE",
         "COUNTER",
     ]
 
+    response = dashboard.app.test_client().get("/")
+    page = response.get_data(as_text=True)
+    assert response.status_code == 200
+    assert 'id="live-conversation"' in page
+    assert "Latest negotiation" in page
+    assert 'id="conversations"' in page
+    assert "proposes 90 per unit." in page
+    assert "counters at 100 per unit." in page
+
     negotiation_activity.finish_session("live-session", "agreed")
     assert negotiation_activity.get_active_sessions() == []
+
+
+def test_latest_negotiation_uses_most_recent_start_time(tmp_path, monkeypatch):
+    now = datetime.now(timezone.utc)
+    older_time = (now - timedelta(minutes=10)).isoformat()
+    latest_time = (now - timedelta(minutes=1)).isoformat()
+
+    def session_log(session_id, started_at, product):
+        return (
+            f"## Negotiation session `{session_id}`\n\n"
+            f"- Started (UTC): {started_at}\n"
+            f"- Product: {product}\n\n"
+            "### T001 — Buyer — PROPOSE\n\n"
+            f"- Logged (UTC): {started_at}\n"
+            "- Says: proposes 10 per unit.\n\n"
+            "**Outcome: agreed**\n"
+            "- Agreed price: 10.00 per unit\n"
+        )
+
+    log_path = tmp_path / "negotiations.md"
+    log_path.write_text(
+        session_log("latest-session", latest_time, "Latest product")
+        + "\n"
+        + session_log("older-session", older_time, "Older product"),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(dashboard, "LOG_PATH", log_path)
+    monkeypatch.setattr(
+        dashboard,
+        "DATABASE_PATH",
+        tmp_path / "missing-procurement.db",
+    )
+    monkeypatch.setattr(
+        negotiation_activity,
+        "ACTIVITY_DB_PATH",
+        tmp_path / "activity.db",
+    )
+
+    snapshot = dashboard.get_dashboard_snapshot()
+
+    assert snapshot["latest_session"]["id"] == "latest-session"
+    assert snapshot["latest_session"]["product"] == "Latest product"
+    assert snapshot["sessions"][0]["id"] == "latest-session"

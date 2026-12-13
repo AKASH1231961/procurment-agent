@@ -16,8 +16,11 @@ negotiation history, procurement status, and performance metrics.
 5. Shows inventory, conversations, and evaluation metrics in the supervisor UI.
 
 The buyer will not negotiate without an explicitly supplied maximum price.
-When running the agent, omitted terms default to 50 units and an opening offer
-of 90% of the maximum price.
+When running the agent, omitted quantity defaults to 50 units. Unless explicitly
+provided, the opening offer is 90% of the selected supplier's listed price,
+capped at the buyer's authorized maximum. If the seller does not accept, the
+buyer retries once with 25% more units (rounded up), while keeping total spend
+within the original quantity multiplied by the authorized maximum unit price.
 
 ## Requirements
 
@@ -67,7 +70,9 @@ SQL schemas, or database files. They must be provided separately:
   expected by `Inventory_db .py`.
 - Put the negotiation corpus at
   `corpus/negotiation-strategy-sft-100k.jsonl` if tactical retrieval advice is
-  needed. Retrieval is used for large price gaps or stalled negotiations.
+  needed. Retrieval uses Chroma semantic embeddings for large price gaps or
+  stalled negotiations. The vector index is cached locally under
+  `~/.cache/agentic_procurement/`.
 - The runtime databases are local: `procurement.db` for inventory and
   `negotiation_activity.db` for live session activity. Do not copy production
   databases into source control.
@@ -130,9 +135,12 @@ python inventory_langchain_agent.py \
   --quantity 50
 ```
 
-`--initial-offer` cannot exceed `--max-price`. The maximum price is required
-for negotiation; without it, the agent only checks inventory and sources
-suppliers.
+`--initial-offer` cannot exceed `--max-price`. If omitted, the opening offer is
+derived from 90% of the selected supplier's listed price and capped at
+`--max-price`. The maximum price is required for negotiation; without it, the
+agent only checks inventory and sources suppliers. A one-time 25% quantity
+increase is attempted after a non-acceptance, but the original total-spend cap
+remains in force, lowering the allowed per-unit price for the larger quantity.
 
 ## Supervisor dashboard metrics
 
@@ -148,9 +156,10 @@ are not available, rather than a measured zero.
 - **Savings vs. budget:** average `(authorized maximum − agreed price) ÷
   authorized maximum` for agreements with the required prices. This compares
   against the buyer's limit; it is not proof of market savings.
-- **Total cost avoided:** sums `(authorized maximum − agreed price) ×
-  quantity` for eligible agreements. This is also relative to the buyer's
-  limit, not a verified counterfactual cost.
+- **Total cost avoided:** for new sessions, sums the original total-spend cap
+  minus the actual agreed total. Older sessions without those values use
+  `(authorized maximum − agreed price) × quantity`. This is relative to the
+  buyer's limit, not a verified counterfactual cost.
 - **Savings vs. seller's first ask:** average `(seller's first counter −
   agreed price) ÷ seller's first counter`, for agreed negotiations where the
   seller countered before the deal.
@@ -159,8 +168,9 @@ are not available, rather than a measured zero.
   final price is below the quote; negative means it is above. Search prices
   may be estimates and should be checked for matching product, unit, and
   currency.
-- **Budget compliance:** agreements at or below the authorized maximum divided
-  by agreements for which both values are available.
+- **Budget compliance:** agreements within the original total-spend cap (when
+  logged), or at or below the authorized unit-price maximum for older sessions,
+  divided by agreements for which the required values are available.
 
 ### Procurement status
 

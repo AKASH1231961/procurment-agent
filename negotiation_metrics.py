@@ -63,7 +63,17 @@ def deal_quality(sessions: list[dict[str, Any]]) -> dict[str, Any]:
         vs_budget.append(saving)
         agreed_price = price_value(session["agreed_price"])
         limit = price_value(session["max_price"])
-        cost_avoided += (limit - agreed_price) * (price_value(session.get("quantity")) or 0)
+        total_spend_cap = price_value(
+            session.get("original_total_spend_cap")
+        )
+        actual_total = price_value(session.get("total_amount"))
+        if total_spend_cap is not None and actual_total is not None:
+            cost_avoided += total_spend_cap - actual_total
+        else:
+            cost_avoided += (
+                (limit - agreed_price)
+                * (price_value(session.get("original_quantity") or session.get("quantity")) or 0)
+            )
         ask = _first_seller_ask(session)
         if ask:
             vs_ask.append((ask - agreed_price) / ask)

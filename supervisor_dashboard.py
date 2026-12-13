@@ -212,9 +212,18 @@ def _parse_sessions(log_text: str) -> list[dict[str, Any]]:
             or _field(section, "Seller agent")
             or "Unknown supplier",
             "product": _field(section, "Product") or "Unknown item",
-            "quantity": _field(section, "Quantity"),
+            "quantity": (
+                _field(section, "Agreed quantity")
+                or _field(section, "Quantity")
+            ),
+            "original_quantity": _field(section, "Quantity"),
             "opening_offer": _field(section, "Opening offer"),
             "max_price": _field(section, "Buyer maximum"),
+            "original_total_spend_cap": _field(
+                section,
+                "Original total-spend cap",
+            ),
+            "total_amount": _field(section, "Total amount"),
             "benchmark_price": _field(section, "Supplier benchmark price"),
             "status": status,
             "outcome": outcome,
@@ -225,7 +234,11 @@ def _parse_sessions(log_text: str) -> list[dict[str, Any]]:
             "evaluation": evaluation,
         })
 
-    return list(reversed(sessions))
+    return sorted(
+        sessions,
+        key=lambda session: _session_started_timestamp(session.get("started_at")),
+        reverse=True,
+    )
 
 
 def _message_price(body: str, message_type: str) -> float | None:
@@ -354,7 +367,15 @@ def _negotiation_metrics(sessions: list[dict[str, Any]]) -> dict[str, Any]:
         agreed_price = _price_value(session.get("agreed_price"))
         max_price = _price_value(session.get("max_price"))
         benchmark_price = _price_value(session.get("benchmark_price"))
-        if agreed_price is not None and max_price is not None:
+        total_spend_cap = _price_value(
+            session.get("original_total_spend_cap")
+        )
+        total_amount = _price_value(session.get("total_amount"))
+        if total_spend_cap is not None and total_amount is not None:
+            budget_evaluable += 1
+            if total_amount <= total_spend_cap:
+                compliant += 1
+        elif agreed_price is not None and max_price is not None:
             budget_evaluable += 1
             if agreed_price <= max_price:
                 compliant += 1
@@ -417,6 +438,7 @@ def get_dashboard_snapshot() -> dict[str, Any]:
         live_session = active_by_id.pop(session["id"], None)
         if live_session:
             session["status"] = "In progress"
+            session["quantity"] = str(live_session["quantity"])
             session["messages"] = live_session["messages"]
     for live_session in active_by_id.values():
         sessions.insert(0, {
@@ -435,6 +457,10 @@ def get_dashboard_snapshot() -> dict[str, Any]:
             "messages": live_session["messages"],
             "evaluation": None,
         })
+    sessions.sort(
+        key=lambda session: _session_started_timestamp(session.get("started_at")),
+        reverse=True,
+    )
     database = _read_database()
     metrics = _negotiation_metrics(sessions)
     active_session_count = sum(session["status"] == "In progress" for session in sessions)
@@ -443,6 +469,7 @@ def get_dashboard_snapshot() -> dict[str, Any]:
     return {
         **database,
         "sessions": sessions[:30],
+        "latest_session": sessions[0] if sessions else None,
         **metrics,
         "active_sessions": active_session_count,
         "shortages": sum(item["current_stock"] <= item["reorder_threshold"] for item in items),
@@ -450,6 +477,18 @@ def get_dashboard_snapshot() -> dict[str, Any]:
         "token_usage": _read_token_usage(log_text),
         "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
     }
+
+
+def _session_started_timestamp(started_at: str | None) -> float:
+    if not started_at:
+        return 0
+    try:
+        started = datetime.fromisoformat(started_at.replace("Z", "+00:00"))
+    except ValueError:
+        return 0
+    if started.tzinfo is None:
+        started = started.replace(tzinfo=timezone.utc)
+    return started.timestamp()
 
 
 @app.get("/")

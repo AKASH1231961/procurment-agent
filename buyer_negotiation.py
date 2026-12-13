@@ -24,13 +24,22 @@ def resolve_buyer_terms(
     max_price: float,
     quantity: int = 50,
     initial_offer: float | None = None,
+    seller_price: float | None = None,
 ) -> tuple[int, float]:
     """Apply documented defaults without inventing the buyer's budget."""
     if not math.isfinite(max_price) or max_price <= 0:
         raise ValueError("max_price must be a finite positive number")
     if quantity < 1:
         raise ValueError("quantity must be at least 1")
-    offer = max_price * 0.9 if initial_offer is None else initial_offer
+    if seller_price is not None and (
+        not math.isfinite(seller_price) or seller_price <= 0
+    ):
+        raise ValueError("seller_price must be a finite positive number")
+    offer = (
+        min((seller_price if seller_price is not None else max_price) * 0.9, max_price)
+        if initial_offer is None
+        else initial_offer
+    )
     if not math.isfinite(offer) or offer <= 0:
         raise ValueError("initial_offer must be a finite positive number")
     if offer > max_price:
@@ -152,11 +161,107 @@ def run_buyer_negotiation(
     turn_id += 1
     history.extend((proposal.model_dump(), response.model_dump()))
 
+    original_total_cap = quantity * max_price
+    current_quantity = quantity
+    current_max_price = max_price
+    schedule_start = float(initial_offer)
+    quantity_retry_used = False
+
+    def finish_agreement(
+        agreement: NegotiationMessage,
+        rounds: int,
+    ) -> dict[str, Any]:
+        agreed_price = agreement.payload.get("agreed_price_per_unit")
+        agreed_quantity = agreement.payload.get(
+            "agreed_quantity",
+            agreement.payload.get("quantity", current_quantity),
+        )
+        if (
+            not isinstance(agreed_price, (int, float))
+            or isinstance(agreed_price, bool)
+            or not math.isfinite(agreed_price)
+            or agreed_price <= 0
+            or agreed_price > current_max_price
+            or not isinstance(agreed_quantity, int)
+            or isinstance(agreed_quantity, bool)
+            or agreed_quantity != current_quantity
+        ):
+            raise ValueError("Seller agreement does not match the authorized terms")
+
+        calculated_total = agreed_price * agreed_quantity
+        reported_total = agreement.payload.get("total_amount")
+        if (
+            not math.isfinite(calculated_total)
+            or calculated_total > original_total_cap + 1e-9
+            or (
+                reported_total is not None
+                and (
+                    not isinstance(reported_total, (int, float))
+                    or isinstance(reported_total, bool)
+                    or not math.isfinite(reported_total)
+                    or not math.isclose(
+                        reported_total,
+                        calculated_total,
+                        rel_tol=1e-9,
+                        abs_tol=1e-9,
+                    )
+                )
+            )
+        ):
+            raise ValueError("Seller agreement exceeds the original total-spend cap")
+
+        result = _result("agreed", agreement, history, rounds)
+        result["agreed_quantity"] = agreed_quantity
+        result["total_amount"] = calculated_total
+        return finish(result)
+
+    if response.message_type in {"COUNTER", "REJECT"}:
+        quantity_retry_used = True
+        current_quantity = (quantity * 5 + 3) // 4
+        current_max_price = original_total_cap / current_quantity
+        schedule_start = min(float(initial_offer), current_max_price)
+        retry_offer = schedule_start
+        with log_path.open("a", encoding="utf-8") as log_file:
+            log_file.write(
+                "\n### Buyer quantity adjustment\n\n"
+                f"- Original quantity: {quantity}\n"
+                f"- Increased quantity: {current_quantity} "
+                "(one-time 25% increase, rounded up to whole units)\n"
+                f"- Adjusted maximum unit price: {current_max_price:.2f}\n"
+                f"- Original total-spend cap: {original_total_cap:.2f}\n"
+            )
+        retry = _buyer_message(
+            "PROPOSE",
+            seller,
+            session_id,
+            {
+                "product": product,
+                "quantity": current_quantity,
+                "proposed_price_per_unit": retry_offer,
+            },
+        )
+        _log_message(log_path, turn_id, retry)
+        turn_id += 1
+        response = seller.handle_message(retry)
+        log_new_seller_usage()
+        _log_message(log_path, turn_id, response)
+        turn_id += 1
+        history.extend((retry.model_dump(), response.model_dump()))
+        buyer_offer = retry_offer
+
     for round_number in range(1, max_rounds + 1):
         if response.message_type == "ACCEPT":
-            return finish(_result("agreed", response, history, round_number - 1))
+            return finish_agreement(
+                response,
+                1 if quantity_retry_used else round_number - 1,
+            )
         if response.message_type == "REJECT":
-            return finish(_result("rejected", response, history, round_number - 1))
+            return finish(_result(
+                "rejected",
+                response,
+                history,
+                1 if quantity_retry_used else round_number - 1,
+            ))
         if response.message_type != "COUNTER":
             raise ValueError(
                 f"Unexpected seller message type: {response.message_type}"
@@ -165,8 +270,8 @@ def run_buyer_negotiation(
         seller_counter = float(response.payload["counter_price_per_unit"])
         if not math.isfinite(seller_counter) or seller_counter <= 0:
             raise ValueError("Seller counter must be a finite positive number")
-        planned_offer = initial_offer + (
-            (max_price - initial_offer) * round_number / max_rounds
+        planned_offer = schedule_start + (
+            (current_max_price - schedule_start) * round_number / max_rounds
         )
         coach_counter = (
             previous_coaching is not None
@@ -183,7 +288,7 @@ def run_buyer_negotiation(
                 session_id,
                 {
                     "product": product,
-                    "quantity": quantity,
+                    "quantity": current_quantity,
                     "agreed_price_per_unit": seller_counter,
                 },
             )
@@ -194,12 +299,13 @@ def run_buyer_negotiation(
             _log_message(log_path, turn_id, response)
             turn_id += 1
             history.extend((acceptance.model_dump(), response.model_dump()))
-            status = "agreed" if response.message_type == "CONFIRM" else "rejected"
-            return finish(_result(status, response, history, round_number))
+            if response.message_type == "CONFIRM":
+                return finish_agreement(response, round_number)
+            return finish(_result("rejected", response, history, round_number))
 
         if coach_counter:
             planned_offer = min(
-                max_price,
+                current_max_price,
                 buyer_offer + (seller_counter - buyer_offer) / 2,
             )
 
@@ -229,7 +335,7 @@ def run_buyer_negotiation(
         trigger_reasons = []
         if (
             seller_counter >= buyer_offer * LARGE_GAP_RATIO
-            or seller_counter > max_price
+            or seller_counter > current_max_price
         ):
             trigger_reasons.append("large_gap")
         if no_progress_streak >= STALL_COMPARISONS_REQUIRED:
@@ -251,8 +357,8 @@ def run_buyer_negotiation(
             )
             query = _build_tactical_query(
                 product=product,
-                quantity=quantity,
-                max_price=max_price,
+                quantity=current_quantity,
+                max_price=current_max_price,
                 buyer_offer=buyer_offer,
                 seller_counter=seller_counter,
                 seller_reasoning=str(response.payload.get("reasoning", "")),
@@ -294,7 +400,10 @@ def run_buyer_negotiation(
 
         if round_number == max_rounds or planned_offer <= buyer_offer:
             rejection_payload = {
-                "reason": "Seller counter exceeds the buyer's authorized limit.",
+                "reason": (
+                    "No agreement was reached within the remaining rounds and "
+                    "the buyer's authorized unit-price and total-spend limits."
+                ),
             }
             if advice_for_turn and "buyer_message" in advice_for_turn:
                 rejection_payload["buyer_message"] = advice_for_turn["buyer_message"]
@@ -313,10 +422,10 @@ def run_buyer_negotiation(
             history.extend((rejection.model_dump(), response.model_dump()))
             return finish(_result("rejected", response, history, round_number))
 
-        buyer_offer = min(float(planned_offer), float(max_price))
+        buyer_offer = min(float(planned_offer), float(current_max_price))
         counter_payload = {
             "product": product,
-            "quantity": quantity,
+            "quantity": current_quantity,
             "counter_price_per_unit": buyer_offer,
         }
         if advice_for_turn and "buyer_message" in advice_for_turn:
@@ -362,6 +471,7 @@ def _start_session_log(
             f"- Quantity: {quantity}\n"
             f"- Opening offer: {initial_offer:.2f} per unit\n"
             f"- Buyer maximum: {max_price:.2f} per unit\n"
+            f"- Original total-spend cap: {quantity * max_price:.2f}\n"
             f"- Maximum rounds: {max_rounds}\n"
             + (
                 f"- Supplier benchmark price: {benchmark_price:.2f} per unit\n"
@@ -407,6 +517,12 @@ def _log_message(
         speaker=role,
         message_type=message.message_type,
         message_text=readable_message,
+        quantity=(
+            payload_quantity
+            if isinstance((payload_quantity := message.payload.get("quantity")), int)
+            and not isinstance(payload_quantity, bool)
+            else None
+        ),
     )
 
 
@@ -599,6 +715,10 @@ def _finish(log_path: Path, result: dict[str, Any]) -> dict[str, Any]:
             log_file.write(
                 f"- Agreed price: {result['agreed_price_per_unit']} per unit\n"
             )
+        if result.get("agreed_quantity") is not None:
+            log_file.write(f"- Agreed quantity: {result['agreed_quantity']}\n")
+        if result.get("total_amount") is not None:
+            log_file.write(f"- Total amount: {result['total_amount']:.2f}\n")
         if result.get("reason"):
             log_file.write(f"- Reason: {result['reason']}\n")
     return result

@@ -157,9 +157,11 @@ def negotiate_with_first_supplier(
 
     max_price must come from the user's instruction or an explicit procurement
     policy. When supplied, omitted quantity defaults to 50 and initial_offer
-    defaults to 90 percent of max_price.
+    defaults to 90 percent of the supplier's listed price, capped at max_price.
+    If the seller does not accept, the buyer retries once with 25 percent more
+    units while preserving the original total-spend cap.
     """
-    quantity, initial_offer = resolve_buyer_terms(
+    quantity, _ = resolve_buyer_terms(
         max_price=max_price,
         quantity=quantity,
         initial_offer=initial_offer,
@@ -176,7 +178,19 @@ def negotiate_with_first_supplier(
     )[0]
 
     supplier_name = best_candidate.get("supplier_name", "Unknown supplier")
-    listed_price = float(best_candidate.get("estimated_price") or initial_offer)
+    raw_listed_price = best_candidate.get("estimated_price")
+    try:
+        listed_price = float(raw_listed_price)
+    except (TypeError, ValueError):
+        listed_price = float(max_price)
+    if not math.isfinite(listed_price) or listed_price <= 0:
+        listed_price = float(max_price)
+    quantity, initial_offer = resolve_buyer_terms(
+        max_price=max_price,
+        quantity=quantity,
+        initial_offer=initial_offer,
+        seller_price=listed_price,
+    )
     seller = create_seller_agent_for_supplier({
         "company_name": supplier_name,
         "product_name": product,
@@ -234,8 +248,14 @@ model = ChatGroq(
     groq_api_key=api_key,
 )
 
+inventory_model = ChatGroq(
+    model="openai/gpt-oss-120b",
+    temperature=0,
+    groq_api_key=api_key,
+)
+
 inventory_monitor = create_agent(
-    model=model,
+    model=inventory_model,
     tools=[
         check_inventory,
         find_suppliers_for_restock,
@@ -249,9 +269,12 @@ inventory_monitor = create_agent(
         "active procurement task ID. After suppliers are found, choose the best "
         "candidate and call negotiate_with_first_supplier only when the user or an "
         "explicit procurement policy provides an authorized maximum price per unit. "
-        "Use any supplied opening offer and quantity exactly. If either is omitted, "
-        "use the tool's documented defaults: 90% of max_price for the opening offer "
-        "and 50 units for quantity. Never invent a maximum price or supplier "
+        "Use any supplied opening offer and quantity exactly. If the opening offer "
+        "is omitted, use 90% of the selected supplier's listed price, capped at "
+        "max_price; if quantity is omitted, use 50 units. If the seller does not "
+        "accept the opening offer, retry once with 25% more units, rounded up, while "
+        "keeping total spend within the original quantity multiplied by max_price. "
+        "Never invent a maximum price or supplier "
         "information. If the maximum price is missing, do not negotiate. Report the "
         "shortage, supplier list, and full negotiation outcome."
     ),
@@ -270,7 +293,10 @@ if __name__ == "__main__":
     parser.add_argument(
         "--initial-offer",
         type=float,
-        help="Opening offer per unit (defaults to 90%% of --max-price).",
+        help=(
+            "Opening offer per unit (defaults to 90%% of the supplier's listed "
+            "price, capped at --max-price)."
+        ),
     )
     parser.add_argument(
         "--quantity",
@@ -292,9 +318,18 @@ if __name__ == "__main__":
         )
         negotiation_context = (
             f" The user explicitly authorized a maximum price of "
-            f"${args.max_price:.2f} per unit, an opening offer of "
-            f"${initial_offer:.2f} per unit, and a quantity of {quantity}. "
-            "Use exactly these negotiation terms."
+            f"${args.max_price:.2f} per unit and a quantity of {quantity}. "
+            + (
+                f"The user explicitly supplied an opening offer of "
+                f"${initial_offer:.2f} per unit; use it exactly. "
+                if args.initial_offer is not None
+                else "No opening offer was specified; derive it as 90% of the "
+                "selected supplier's listed price, capped at the authorized "
+                "maximum. "
+            )
+            + "If the seller does not accept the opening offer, retry once with "
+            "25% more units, rounded up, while preserving the original total-spend "
+            "cap. Do not invent extra budget."
         )
     else:
         negotiation_context = (
@@ -329,8 +364,8 @@ if __name__ == "__main__":
             agent="buyer_agent",
             model=(
                 response_metadata.get("model_name")
-                or getattr(model, "model", None)
-                or getattr(model, "model_name", None)
+                or getattr(inventory_model, "model", None)
+                or getattr(inventory_model, "model_name", None)
             ),
             usage_metadata=getattr(message, "usage_metadata", None),
             session_id=f"{inventory_run_id}-call-{llm_call_number}",

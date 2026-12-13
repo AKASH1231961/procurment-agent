@@ -109,6 +109,7 @@ def record_message(
     speaker: str,
     message_type: str,
     message_text: str,
+    quantity: int | None = None,
 ) -> None:
     logged_at = _now()
     with _connect() as connection:
@@ -128,10 +129,10 @@ def record_message(
         connection.execute(
             """
             UPDATE negotiation_activity
-            SET updated_at=?, status='in_progress'
+            SET quantity=COALESCE(?, quantity), updated_at=?, status='in_progress'
             WHERE session_id=?
             """,
-            (logged_at, session_id),
+            (quantity, logged_at, session_id),
         )
 
 

@@ -69,7 +69,7 @@ class CounteringSeller:
         )
 
 
-def test_buyer_accepts_seller_counter_within_scheduled_offer():
+def test_buyer_retries_with_more_units_within_original_spend_cap():
     seller = CounteringSeller([102.0])
 
     result = run_buyer_negotiation(
@@ -82,11 +82,67 @@ def test_buyer_accepts_seller_counter_within_scheduled_offer():
     )
 
     assert result["status"] == "agreed"
-    assert result["agreed_price_per_unit"] == 102.0
+    assert result["agreed_price_per_unit"] == 88.0
+    assert result["agreed_quantity"] == 5
+    assert result["total_amount"] == 440.0
+    assert [
+        (message.message_type, message.payload["quantity"])
+        for message in seller.messages
+    ] == [("PROPOSE", 4), ("PROPOSE", 5)]
+    assert result["total_amount"] <= 4 * 110.0
+
+
+def test_buyer_retries_after_seller_rejects_opening_proposal(tmp_path):
+    class RejectOpeningSeller:
+        agent_id = "seller"
+
+        def __init__(self):
+            self.messages = []
+
+        def handle_message(self, message):
+            self.messages.append(message)
+            if len(self.messages) == 1:
+                return NegotiationMessage(
+                    message_type="REJECT",
+                    session_id=message.session_id,
+                    from_agent=self.agent_id,
+                    to_agent=message.from_agent,
+                    timestamp="",
+                    payload={"reason": "Opening price declined"},
+                )
+            price = message.payload["proposed_price_per_unit"]
+            quantity = message.payload["quantity"]
+            return NegotiationMessage(
+                message_type="ACCEPT",
+                session_id=message.session_id,
+                from_agent=self.agent_id,
+                to_agent=message.from_agent,
+                timestamp="",
+                payload={
+                    "agreed_price_per_unit": price,
+                    "agreed_quantity": quantity,
+                    "total_amount": price * quantity,
+                },
+            )
+
+    seller = RejectOpeningSeller()
+    result = run_buyer_negotiation(
+        seller=seller,
+        product="Widget",
+        quantity=4,
+        initial_offer=90.0,
+        max_price=100.0,
+        log_path=tmp_path / "rejected-opening.md",
+    )
+
+    assert result["status"] == "agreed"
     assert [message.message_type for message in seller.messages] == [
         "PROPOSE",
-        "ACCEPT",
+        "PROPOSE",
     ]
+    assert seller.messages[1].payload["quantity"] == 5
+    assert seller.messages[1].payload["proposed_price_per_unit"] == 80.0
+    assert result["total_amount"] == 400.0
 
 
 def test_negotiation_log_records_available_supplier_benchmark(tmp_path):
@@ -139,7 +195,8 @@ def test_negotiation_messages_are_visible_while_the_session_is_active(
     assert result["status"] == "agreed"
     assert observations[0][0]["status"] == "in_progress"
     assert observations[0][0]["messages"][0]["message_type"] == "PROPOSE"
-    assert observations[1][0]["messages"][-1]["message_type"] == "ACCEPT"
+    assert observations[1][0]["messages"][-1]["message_type"] == "PROPOSE"
+    assert observations[1][0]["quantity"] == 5
     assert negotiation_activity.get_active_sessions() == []
 
 
@@ -147,11 +204,11 @@ def test_parent_agent_feedback_changes_next_same_product_session(tmp_path):
     log_path = tmp_path / "coached-negotiations.md"
 
     first_result = run_buyer_negotiation(
-        seller=CounteringSeller([92.0]),
+        seller=CounteringSeller([92.0, 91.0]),
         product="Widget",
         quantity=4,
         initial_offer=90.0,
-        max_price=100.0,
+        max_price=120.0,
         max_rounds=5,
         session_id="first-widget-session",
         log_path=log_path,
@@ -166,7 +223,7 @@ def test_parent_agent_feedback_changes_next_same_product_session(tmp_path):
         product="Widget",
         quantity=4,
         initial_offer=90.0,
-        max_price=100.0,
+        max_price=120.0,
         max_rounds=5,
         session_id="second-widget-session",
         log_path=log_path,
@@ -178,8 +235,10 @@ def test_parent_agent_feedback_changes_next_same_product_session(tmp_path):
     ]
     assert second_result["status"] == "agreed"
     assert second_result["parent_feedback_applied"] == first_result["parent_feedback"]
-    assert buyer_messages[1].message_type == "COUNTER"
-    assert buyer_messages[1].payload["counter_price_per_unit"] == 93.0
+    assert buyer_messages[1].message_type == "PROPOSE"
+    assert buyer_messages[1].payload["quantity"] == 5
+    assert buyer_messages[2].message_type == "COUNTER"
+    assert buyer_messages[2].payload["counter_price_per_unit"] == 93.0
     assert all(
         message.payload.get("counter_price_per_unit", 0) <= 100.0
         for message in buyer_messages
@@ -187,8 +246,8 @@ def test_parent_agent_feedback_changes_next_same_product_session(tmp_path):
     assert second_result["agreed_price_per_unit"] <= 100.0
 
 
-def test_buyer_increases_offer_until_seller_accepts(tmp_path):
-    seller = CounteringSeller([108.0, 108.0, 100.0])
+def test_buyer_increases_offer_without_exceeding_adjusted_total_budget(tmp_path):
+    seller = CounteringSeller([130.0, 130.0, 130.0, 110.0])
     log_path = tmp_path / "negotiations.md"
 
     result = run_buyer_negotiation(
@@ -196,7 +255,7 @@ def test_buyer_increases_offer_until_seller_accepts(tmp_path):
         product="Widget",
         quantity=4,
         initial_offer=90.0,
-        max_price=110.0,
+        max_price=150.0,
         max_rounds=5,
         session_id="session-log-test",
         log_path=log_path,
@@ -208,16 +267,17 @@ def test_buyer_increases_offer_until_seller_accepts(tmp_path):
         if message.message_type == "COUNTER"
     ]
     assert result["status"] == "agreed"
-    assert buyer_counters == [94.0, 98.0]
-    assert max(buyer_counters) <= 110.0
+    assert buyer_counters == [96.0, 102.0, 108.0]
+    assert max(buyer_counters) <= 600.0 / 5
+    assert result["agreed_quantity"] == 5
+    assert result["total_amount"] <= 4 * 150.0
     log = log_path.read_text(encoding="utf-8")
     assert "session-log-test" in log
     assert "### T001 — Buyer — PROPOSE" in log
     assert "### T002 — Seller — COUNTER" in log
     assert "### T006 — Seller — COUNTER" in log
-    assert "### T007 — Buyer — ACCEPT" in log
-    assert "### T008 — Seller — CONFIRM" in log
-    assert "counters at 108.0 per unit" in log
+    assert "### T009 — Buyer — COUNTER" in log
+    assert "counters at 130.0 per unit" in log
     assert '"counter_price_per_unit": 108.0' in log
     assert "**Outcome: agreed**" in log
 
@@ -250,13 +310,14 @@ def test_buyer_rejects_counter_above_maximum_at_round_limit():
     )
 
     assert result["status"] == "rejected"
-    assert result["rounds"] == 2
+    assert result["rounds"] == 1
     assert [message.message_type for message in seller.messages] == [
         "PROPOSE",
-        "COUNTER",
+        "PROPOSE",
         "REJECT",
     ]
-    assert seller.messages[1].payload["counter_price_per_unit"] == 95.0
+    assert seller.messages[1].payload["quantity"] == 5
+    assert seller.messages[1].payload["proposed_price_per_unit"] == 80.0
 
 
 def test_retrieval_adds_tactical_wording_without_changing_buyer_offer(
@@ -295,14 +356,14 @@ def test_retrieval_adds_tactical_wording_without_changing_buyer_offer(
         "retrieve_procurement_examples",
         fake_retrieve,
     )
-    seller = CounteringSeller([130.0, 130.0, 130.0])
+    seller = CounteringSeller([200.0, 200.0, 200.0, 200.0])
 
     result = run_buyer_negotiation(
         seller=seller,
         product="Widget",
         quantity=10,
         initial_offer=90.0,
-        max_price=100.0,
+        max_price=200.0,
         max_rounds=5,
         log_path=tmp_path / "negotiations.md",
         strategy_model=FakeModel(),
@@ -320,7 +381,7 @@ def test_retrieval_adds_tactical_wording_without_changing_buyer_offer(
         "seller_not_conceding_after_buyer_increase"
         in result["tactical_advice"][1]["triggers"]
     )
-    assert buyer_counters[0].payload["counter_price_per_unit"] == 92.0
+    assert buyer_counters[0].payload["counter_price_per_unit"] == 102.76923076923077
     assert buyer_counters[0].payload["buyer_message"] == (
         "Could the order volume help narrow the price gap?"
     )
@@ -332,7 +393,8 @@ def test_retrieval_adds_tactical_wording_without_changing_buyer_offer(
     assert "- Total tokens: 134" in log
     assert max(
         message.payload["counter_price_per_unit"] for message in buyer_counters
-    ) <= 100.0
+    ) <= 2000.0 / 13
+    assert result["total_amount"] <= 10 * 200.0
 
 
 def test_seller_token_usage_is_logged_for_each_seller_llm_call(
@@ -345,7 +407,7 @@ def test_seller_token_usage_is_logged_for_each_seller_llm_call(
         def invoke(self, messages):
             class Response:
                 content = (
-                    '{"action": "COUNTER", "counter_price": 95.0, '
+                    '{"action": "COUNTER", "counter_price": 91.0, '
                     '"reasoning": "A reasonable counter."}'
                 )
                 usage_metadata = {
@@ -378,7 +440,7 @@ def test_seller_token_usage_is_logged_for_each_seller_llm_call(
         product="Widget",
         quantity=4,
         initial_offer=90.0,
-        max_price=100.0,
+        max_price=120.0,
         max_rounds=2,
         session_id="seller-usage-test",
         log_path=log_path,
@@ -420,11 +482,11 @@ def test_retrieval_triggers_when_the_buyer_seller_gap_stays_level(
             return Response()
 
     result = run_buyer_negotiation(
-        seller=CounteringSeller([130.0, 132.0, 134.0]),
+        seller=CounteringSeller([300.0, 315.0, 330.0, 345.0]),
         product="Widget",
         quantity=10,
         initial_offer=90.0,
-        max_price=100.0,
+        max_price=200.0,
         max_rounds=5,
         log_path=tmp_path / "gap-negotiations.md",
         strategy_model=FakeModel(),
@@ -468,16 +530,17 @@ def test_buyer_and_rule_based_seller_complete_negotiation(tmp_path):
     result = run_buyer_negotiation(
         seller=seller,
         product="Widget",
-        quantity=10,
+        quantity=4,
         initial_offer=90.0,
-        max_price=100.0,
+        max_price=150.0,
         max_rounds=5,
         log_path=tmp_path / "negotiations.md",
     )
 
     assert result["status"] == "agreed"
-    assert result["agreed_price_per_unit"] == 93.8
-    assert result["total_amount"] == 938.0
+    assert result["agreed_price_per_unit"] == 93.0
+    assert result["agreed_quantity"] == 5
+    assert result["total_amount"] == 465.0
     assert seller.active_sessions["buyer-negotiation"]["status"] == "agreed"
 
 
@@ -488,6 +551,16 @@ def test_tool_buyer_terms_use_only_documented_offer_and_quantity_defaults():
         quantity=30,
         initial_offer=175.0,
     ) == (30, 175.0)
+    assert resolve_buyer_terms(
+        max_price=200.0,
+        quantity=30,
+        seller_price=150.0,
+    ) == (30, 135.0)
+    assert resolve_buyer_terms(
+        max_price=100.0,
+        quantity=30,
+        seller_price=150.0,
+    ) == (30, 100.0)
 
 
 def test_agreement_metrics_count_completed_outcomes_from_negotiation_log(tmp_path):

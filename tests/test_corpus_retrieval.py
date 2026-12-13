@@ -9,7 +9,7 @@ from corpus_retrieval import retrieve_procurement_examples
 
 def test_retrieval_filters_to_procurement_and_vendor_examples(tmp_path):
     corpus_path = tmp_path / "examples.jsonl"
-    index_path = tmp_path / "retrieval.sqlite3"
+    index_path = tmp_path / "retrieval-chroma"
     records = [
         {
             "id": "procurement-1",
@@ -83,4 +83,4 @@ def test_retrieval_filters_to_procurement_and_vendor_examples(tmp_path):
         example["category"] in {"procurement", "vendor_negotiation"}
         for example in results
     )
-    assert index_path.is_file()
+    assert index_path.is_dir()

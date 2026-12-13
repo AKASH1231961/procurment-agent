@@ -67,6 +67,20 @@ def test_deal_quality():
     assert result["total_cost_avoided"] == pytest.approx(10 * 10 + 30 * 10)
 
 
+def test_total_cost_avoided_uses_original_spend_cap_for_increased_quantity():
+    result = metrics.deal_quality([{
+        "outcome": "agreed",
+        "agreed_price": "80.00 per unit",
+        "max_price": "110.00 per unit",
+        "quantity": "5",
+        "original_quantity": "4",
+        "original_total_spend_cap": "440.00",
+        "total_amount": "400.00",
+    }])
+
+    assert result["total_cost_avoided"] == 40.0
+
+
 def test_latency_uses_message_timestamps():
     result = metrics.latency(sessions())
     assert result["max_session_seconds"] == 8
